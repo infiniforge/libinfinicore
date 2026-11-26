@@ -49,6 +49,13 @@ Original resource types and package names are retained. Core is the owner of the
 
 Registered format validators run before generic compressor classification for compressed files/streams. A verified SVGZ image can therefore retain its image identity while arbitrary gzip remains a compressed container. Core continues to depend only on Stream and its declared platform/compression adapters; image validation remains in Canvas through the capability interface.
 
+Amiga IFF image identity recognizes ILBM/PBM, ACBM, RGB8/RGBN and DEEP/TVPP forms
+by their FORM/chunk headers, including extensionless files. Extension associations
+cover common HAM, DCTV, SHAM, multipalette, Blitter-library and FCY/icon/bank names;
+Canvas remains the image decoder and thumbnail renderer. A reversed outer FORM
+length is accepted only when its little-endian value exactly matches the resource
+length, and a small outer-length overrun is accepted only when chunk data fits.
+
 ARJ identification requires a complete main header with valid length, main-header
 file type and CRC32. The two-byte marker alone is insufficient. Numbered ARJ
 volume suffixes overlap other file types and remain filename candidates only;

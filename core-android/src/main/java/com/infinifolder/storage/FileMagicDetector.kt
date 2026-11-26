@@ -595,7 +595,7 @@ object FileMagicDetector {
             return when (String(header, 8, 4, StandardCharsets.US_ASCII)) {
                 "AIFF", "AIFC" -> FileMagicResult("audio/x-aiff", "AIFF Audio")
                 "8SVX" -> FileMagicResult("audio/x-8svx", "Amiga 8SVX Audio")
-                "ILBM", "PBM " -> if (isValidIlbmHeader(header, resourceLength))
+                "ILBM", "PBM ", "ACBM", "RGB8", "RGBN", "DEEP", "TVPP" -> if (isValidIlbmHeader(header, resourceLength))
                     FileMagicResult("image/x-ilbm", "Amiga IFF Bitmap") else null
                 else -> null
             }
@@ -937,46 +937,153 @@ object FileMagicDetector {
         return detectTextFormat(header)
     }
 
-    /** Validate the chunk structure needed to identify an IFF ILBM/PBM bitmap. */
+    /** Validate the bounded IFF picture structure used for Amiga image identity. */
     private fun isValidIlbmHeader(header: ByteArray, resourceLength: Long?): Boolean {
         if (header.size < 20) return false
-        val formLength = u32be(header, 4)
-        if (formLength < 4L) return false
-        val formEnd = formLength + 8L
-        if (resourceLength != null && formEnd > resourceLength) return false
         val formType = String(header, 8, 4, StandardCharsets.US_ASCII)
-        if (formType != "ILBM" && formType != "PBM ") return false
+        if (formType in setOf("DEEP", "TVPP")) return isValidDeepHeader(header, resourceLength)
+        if (formType !in setOf("ILBM", "PBM ", "ACBM", "RGB8", "RGBN")) return false
+        val availableLength = resourceLength ?: header.size.toLong()
+        var formEnd = u32be(header, 4) + 8L
+        // Repair the exact little-endian outer length found in a real LBM sample, and
+        // accept small FORM-length overruns when every actual chunk still fits the file.
+        if (formEnd !in 12L..(availableLength + 8L)) {
+            val littleEndianEnd = u32le(header, 4) + 8L
+            if (littleEndianEnd == availableLength) formEnd = littleEndianEnd else return false
+        }
+        if (formEnd > availableLength + 8L) return false
 
         val scanEnd = minOf(header.size.toLong(), formEnd).toInt()
         var offset = 12
-        var validBitmapHeader = false
-        var bodyChunkPresent = false
+        var width = 0
+        var height = 0
+        var planes = 0
+        var masking = -1
+        var compression = -1
+        var bodyPresent = false
+        val bodyTag = if (formType == "ACBM") "ABIT" else "BODY"
         while (offset + 8 <= scanEnd) {
             val chunkId = String(header, offset, 4, StandardCharsets.US_ASCII)
             val chunkLength = u32be(header, offset + 4)
             val dataStart = offset.toLong() + 8L
             val dataEnd = dataStart + chunkLength
-            if (dataEnd < dataStart || dataEnd > formEnd) return false
+            if (dataEnd < dataStart || dataEnd > formEnd || dataEnd > availableLength) return false
             if (chunkId == "BMHD") {
                 if (chunkLength < 20L || dataStart + 20L > scanEnd) return false
                 val start = dataStart.toInt()
-                val width = u16be(header, start)
-                val height = u16be(header, start + 2)
-                val planes = u8(header, start + 8)
-                val compression = u8(header, start + 10)
-                if (width !in 1..32768 || height !in 1..32768 || planes !in 1..24 || compression !in 0..1)
+                width = u16be(header, start)
+                height = u16be(header, start + 2)
+                planes = u8(header, start + 8)
+                masking = u8(header, start + 9)
+                compression = u8(header, start + 10)
+                if (width !in 1..40000 || height !in 1..40000 || planes !in 1..32 || masking !in 0..2)
                     return false
-                validBitmapHeader = true
-            } else if (chunkId == "BODY") {
+                when (formType) {
+                    "RGB8" -> if (planes != 25 || masking != 0 || compression !in 3..4) return false
+                    "RGBN" -> if (planes != 13 || masking != 0 || compression != 4) return false
+                    else -> if (compression !in 0..1 || (formType == "PBM " && masking == 1)) return false
+                }
+            } else if (chunkId == bodyTag) {
                 if (chunkLength == 0L) return false
-                bodyChunkPresent = true
+                bodyPresent = true
             }
             val next = dataEnd + (chunkLength and 1L)
-            if (next <= offset.toLong() || next > formEnd) return false
+            if (next <= offset.toLong() || next > formEnd || next > availableLength) return false
             if (next > scanEnd.toLong()) break
             offset = next.toInt()
         }
-        return validBitmapHeader && bodyChunkPresent
+        if (formType == "ACBM" && bodyPresent && width > 0 && height > 0 && planes > 0) {
+            val rowBytes = ((width + 15L) / 16L) * 2L
+            val maskPlanes = if (masking == 1) 1 else 0
+            val minimumBody = rowBytes * (planes + maskPlanes) * height
+            val bodyChunkOffset = findChunkOffset(header, scanEnd, "ABIT")
+            if (bodyChunkOffset >= 0) {
+                val bodyLength = u32be(header, bodyChunkOffset + 4)
+                if (bodyLength < minimumBody) return false
+            }
+        }
+        return width > 0 && height > 0 && planes > 0 && bodyPresent
+    }
+
+    private fun isValidDeepHeader(header: ByteArray, resourceLength: Long?): Boolean {
+        if (header.size < 20) return false
+        val availableLength = resourceLength ?: header.size.toLong()
+        var formEnd = u32be(header, 4) + 8L
+        if (formEnd !in 12L..(availableLength + 8L)) {
+            val littleEndianEnd = u32le(header, 4) + 8L
+            if (littleEndianEnd == availableLength) formEnd = littleEndianEnd else return false
+        }
+        if (formEnd > availableLength + 8L) return false
+        val scanEnd = minOf(header.size.toLong(), formEnd).toInt()
+        var width = 0
+        var height = 0
+        var componentCount = 0
+        var compression = -1
+        var bodyPresent = false
+        var tvdcPresent = false
+        var offset = 12
+        while (offset + 8 <= scanEnd) {
+            val tag = String(header, offset, 4, StandardCharsets.US_ASCII)
+            val chunkLength = u32be(header, offset + 4)
+            val dataStart = offset.toLong() + 8L
+            val dataEnd = dataStart + chunkLength
+            if (dataEnd < dataStart || dataEnd > formEnd || dataEnd > availableLength) return false
+            when (tag) {
+                "DGBL" -> {
+                    if (chunkLength < 8L || dataStart + 8 > scanEnd) return false
+                    val start = dataStart.toInt()
+                    width = u16be(header, start)
+                    height = u16be(header, start + 2)
+                    if (u8(header, start + 4) != 0) return false
+                    compression = u8(header, start + 5)
+                    if (compression !in setOf(0, 1, 5)) return false
+                }
+                "DLOC" -> {
+                    if (chunkLength < 4L || dataStart + 4 > scanEnd) return false
+                    val start = dataStart.toInt()
+                    width = u16be(header, start)
+                    height = u16be(header, start + 2)
+                }
+                "DPEL" -> {
+                    if (chunkLength < 8L || dataStart + 8 > scanEnd) return false
+                    val start = dataStart.toInt()
+                    if (u8(header, start) != 0 || u8(header, start + 1) != 0 || u8(header, start + 2) != 0)
+                        return false
+                    componentCount = u8(header, start + 3)
+                    if (componentCount !in 1..6 || chunkLength != (componentCount + 1L) * 4L) return false
+                    repeat(componentCount) { component ->
+                        val descriptor = start + 4 + component * 4
+                        if (u8(header, descriptor) != 0 || u8(header, descriptor + 2) != 0 ||
+                            u8(header, descriptor + 3) != 8 || u8(header, descriptor + 1) !in setOf(1, 2, 3, 4, 9, 10, 11, 17))
+                            return false
+                    }
+                }
+                "TVDC" -> {
+                    if (chunkLength != 32L) return false
+                    tvdcPresent = true
+                }
+                "DBOD" -> if (chunkLength > 0L) bodyPresent = true else return false
+            }
+            val next = dataEnd + (chunkLength and 1L)
+            if (next <= offset.toLong() || next > formEnd || next > availableLength) return false
+            if (next > scanEnd.toLong()) break
+            offset = next.toInt()
+        }
+        return width in 1..40000 && height in 1..40000 && componentCount > 0 && bodyPresent &&
+            (compression != 5 || tvdcPresent)
+    }
+
+    private fun findChunkOffset(bytes: ByteArray, end: Int, tag: String): Int {
+        var offset = 12
+        while (offset + 8 <= end) {
+            val chunkId = String(bytes, offset, 4, StandardCharsets.US_ASCII)
+            val chunkLength = u32be(bytes, offset + 4)
+            if (chunkId == tag) return offset
+            val next = offset.toLong() + 8L + chunkLength + (chunkLength and 1L)
+            if (next <= offset || next > end) return -1
+            offset = next.toInt()
+        }
+        return -1
     }
 
     /** TGA has no fixed signature; validate its header geometry using the extension hint. */
