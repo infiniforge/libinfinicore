@@ -595,7 +595,7 @@ object FileMagicDetector {
             return when (String(header, 8, 4, StandardCharsets.US_ASCII)) {
                 "AIFF", "AIFC" -> FileMagicResult("audio/x-aiff", "AIFF Audio")
                 "8SVX" -> FileMagicResult("audio/x-8svx", "Amiga 8SVX Audio")
-                "ILBM", "PBM ", "ACBM", "RGB8", "RGBN", "DEEP", "TVPP" -> if (isValidIlbmHeader(header, resourceLength))
+                "ILBM", "PBM ", "ACBM", "RGB8", "RGBN", "DEEP", "TVPP", "FLF " -> if (isValidIlbmHeader(header, resourceLength))
                     FileMagicResult("image/x-ilbm", "Amiga IFF Bitmap") else null
                 else -> null
             }
@@ -942,32 +942,32 @@ object FileMagicDetector {
         if (header.size < 20) return false
         val formType = String(header, 8, 4, StandardCharsets.US_ASCII)
         if (formType in setOf("DEEP", "TVPP")) return isValidDeepHeader(header, resourceLength)
-        if (formType !in setOf("ILBM", "PBM ", "ACBM", "RGB8", "RGBN")) return false
+        if (formType !in setOf("ILBM", "PBM ", "ACBM", "RGB8", "RGBN", "FLF ")) return false
         val availableLength = resourceLength ?: header.size.toLong()
-        var formEnd = u32be(header, 4) + 8L
-        // Repair the exact little-endian outer length found in a real LBM sample, and
-        // accept small FORM-length overruns when every actual chunk still fits the file.
-        if (formEnd !in 12L..(availableLength + 8L)) {
-            val littleEndianEnd = u32le(header, 4) + 8L
-            if (littleEndianEnd == availableLength) formEnd = littleEndianEnd else return false
-        }
-        if (formEnd > availableLength + 8L) return false
-
-        val scanEnd = minOf(header.size.toLong(), formEnd).toInt()
+        if (availableLength < 20) return false
+        // FORM size fields are unreliable in several real Amiga samples. Validate
+        // the bounded chunk chain and the physical source length instead.
+        val scanEnd = minOf(header.size.toLong(), availableLength).toInt()
         var offset = 12
         var width = 0
         var height = 0
         var planes = 0
         var masking = -1
         var compression = -1
-        var bodyPresent = false
         val bodyTag = if (formType == "ACBM") "ABIT" else "BODY"
-        while (offset + 8 <= scanEnd) {
+        while (offset.toLong() + 8 <= scanEnd) {
             val chunkId = String(header, offset, 4, StandardCharsets.US_ASCII)
-            val chunkLength = u32be(header, offset + 4)
+            var chunkLength = u32be(header, offset + 4)
             val dataStart = offset.toLong() + 8L
+            val remaining = availableLength - dataStart
+            if (chunkLength > remaining || chunkLength > Int.MAX_VALUE) {
+                // A known corpus LBM stores BODY's chunk length little-endian.
+                val littleEndianLength = u32le(header, offset + 4)
+                if (chunkId != bodyTag || littleEndianLength <= 0 || littleEndianLength > remaining || littleEndianLength > Int.MAX_VALUE)
+                    return false
+                chunkLength = littleEndianLength
+            }
             val dataEnd = dataStart + chunkLength
-            if (dataEnd < dataStart || dataEnd > formEnd || dataEnd > availableLength) return false
             if (chunkId == "BMHD") {
                 if (chunkLength < 20L || dataStart + 20L > scanEnd) return false
                 val start = dataStart.toInt()
@@ -981,28 +981,26 @@ object FileMagicDetector {
                 when (formType) {
                     "RGB8" -> if (planes != 25 || masking != 0 || compression !in 3..4) return false
                     "RGBN" -> if (planes != 13 || masking != 0 || compression != 4) return false
-                    else -> if (compression !in 0..1 || (formType == "PBM " && masking == 1)) return false
+                    "FLF " -> if (compression !in 0..4) return false
+                    else -> if (compression !in 0..2 ||
+                        (formType == "PBM " && (compression == 2 || masking == 1))) return false
                 }
             } else if (chunkId == bodyTag) {
-                if (chunkLength == 0L) return false
-                bodyPresent = true
+                if (chunkLength <= 0 || dataEnd > availableLength || width == 0 || height == 0 || planes == 0)
+                    return false
+                if (formType == "ACBM") {
+                    val rowBytes = ((width + 15L) / 16L) * 2L
+                    val maskPlanes = if (masking == 1) 1 else 0
+                    if (chunkLength < rowBytes * (planes + maskPlanes) * height) return false
+                }
+                return true
             }
             val next = dataEnd + (chunkLength and 1L)
-            if (next <= offset.toLong() || next > formEnd || next > availableLength) return false
+            if (next <= offset.toLong() || next > availableLength + 1L) return false
             if (next > scanEnd.toLong()) break
             offset = next.toInt()
         }
-        if (formType == "ACBM" && bodyPresent && width > 0 && height > 0 && planes > 0) {
-            val rowBytes = ((width + 15L) / 16L) * 2L
-            val maskPlanes = if (masking == 1) 1 else 0
-            val minimumBody = rowBytes * (planes + maskPlanes) * height
-            val bodyChunkOffset = findChunkOffset(header, scanEnd, "ABIT")
-            if (bodyChunkOffset >= 0) {
-                val bodyLength = u32be(header, bodyChunkOffset + 4)
-                if (bodyLength < minimumBody) return false
-            }
-        }
-        return width > 0 && height > 0 && planes > 0 && bodyPresent
+        return false
     }
 
     private fun isValidDeepHeader(header: ByteArray, resourceLength: Long?): Boolean {
