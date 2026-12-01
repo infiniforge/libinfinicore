@@ -157,10 +157,21 @@ object FileOperations {
         if (partialRecovery && (move || createLinks)) throw IOException("Partial recovery only creates copies with reports")
         if (move && createLinks) throw IOException("Creating shortcuts never removes source entries")
         val destRef = resourceRef(destinationFolderUri)
+        val rootIconGroups = if (!createLinks && !partialRecovery) AssociatedIconResources.discover(provider, entries) else emptyMap()
+        val associatedGroups = linkedMapOf<ResourceRef, AssociatedIconResources.Group>().apply { putAll(rootIconGroups) }
+        val associatedOwnerByIcon = linkedMapOf<ResourceRef, ResourceRef>()
+        fun registerAssociated(groups: Map<ResourceRef, AssociatedIconResources.Group>) {
+            groups.forEach { (owner, group) ->
+                associatedGroups[owner] = group
+                group.overrides.forEach { associatedOwnerByIcon[it.ref] = owner }
+            }
+        }
+        registerAssociated(rootIconGroups)
+        val transferInputEntries = (entries + rootIconGroups.values.flatMap { it.overrides }).distinctBy { it.ref }
         var totalBytes: Long? = null
         var transferredBytes = 0L
         var itemsDone = 0
-        val totalItems = entries.size
+        val totalItems = transferInputEntries.size
         var activeFileName: String? = null
         var activeFileBytes: Long? = null
         var activeFileTotalBytes: Long? = null
@@ -188,14 +199,14 @@ object FileOperations {
             }
         }
         val destinationAssessment = timed("Checking destination capabilities") {
-            when (val result = StorageActionPolicy.destination(activeProvider, destRef, entries, move)) {
+            when (val result = StorageActionPolicy.destination(activeProvider, destRef, transferInputEntries, move)) {
                 is ProviderResult.Success -> result.value.also { it.decision.requireAllowed() }
                 is ProviderResult.Failure -> throw IOException(result.message, result.cause)
                 is ProviderResult.Unsupported -> throw IOException("Cannot check destination capabilities: ${result.capability}")
             }
         }
         val destinationContainers = destinationAssessment.containers
-        val nativeMoveCapabilities = if (move && destinationContainers.isEmpty() && !createLinks && !partialRecovery) {
+        val nativeMoveCapabilities = if (move && destinationContainers.isEmpty() && !createLinks && !partialRecovery && rootIconGroups.isEmpty()) {
             entries.associate { entry ->
                 val request = com.infinifolder.storage.StorageTransferRequest(
                     entry.ref, destRef, entry.metadata.name, move = true)
@@ -205,13 +216,13 @@ object FileOperations {
                 entry.ref to (result as? ProviderResult.Success)?.value
             }
         } else emptyMap()
-        val nativeMoveCandidate = entries.isNotEmpty() && nativeMoveCapabilities.size == entries.size &&
+        val nativeMoveCandidate = rootIconGroups.isEmpty() && entries.isNotEmpty() && nativeMoveCapabilities.size == entries.size &&
             nativeMoveCapabilities.values.all { caps -> caps != null &&
                 com.infinifolder.storage.StorageTransferPlanner.choose(caps, move = true) ==
                     com.infinifolder.storage.TransferStrategy.NATIVE_MOVE }
-        val nativeLinkCandidate = (move && destinationContainers.size == 1 && entries.all {
+        val nativeLinkCandidate = rootIconGroups.isEmpty() && ((move && destinationContainers.size == 1 && entries.all {
             provider.backingResource(it.ref) == destinationContainers.first()
-        }) || nativeMoveCandidate
+        }) || nativeMoveCandidate)
         var requiresNativeLinkPreservation = false
         if (move) timed("Checking source move capabilities") {
             entries.forEach { entry ->
@@ -308,13 +319,19 @@ object FileOperations {
                         skipped(entry, "cannot read directory: ${e.message}")
                         return null
                     }
+                if (!createLinks && !partialRecovery) registerAssociated(AssociatedIconResources.groups(listed))
                 val children = listed.mapNotNull(::scan)
                 sourceChildren[entry.ref] = children
                 scanning.remove(entry.ref)
             }
             return entry
         }
-        val transferEntries = timed("Checking source folders") { entries.mapNotNull { currentSourceRoot = it.ref; scan(it) } }
+        val transferEntries = timed("Checking source folders") {
+            transferInputEntries.mapNotNull { entry ->
+                currentSourceRoot = associatedOwnerByIcon[entry.ref] ?: entry.ref
+                scan(entry)
+            }
+        }
         if (move) {
             val selected = transferEntries.map { it.ref }.toSet()
             fun selectedDescendant(entry: ResourceEntry): Boolean = sourceChildren[entry.ref].orEmpty().any {
@@ -391,7 +408,7 @@ object FileOperations {
         }
         // A private batch may relocate existing allocations without duplicating payloads.
         // Defer its payload-space check until the batch declares whether it can do so.
-        val tryBatchRelocation = move && destinationContainers.isNotEmpty() && incompleteRoots.isEmpty()
+        val tryBatchRelocation = move && destinationContainers.isNotEmpty() && incompleteRoots.isEmpty() && rootIconGroups.isEmpty()
         if (!tryBatchRelocation && !nativeMoveCandidate) checkCapacity()
         var useStagedRandomAccessFallback = false
         fun approveStagedFallback(source: ResourceEntry, reason: String) {
@@ -435,6 +452,9 @@ object FileOperations {
         val undo = TransferUndoJournal(provider, { if (published) provider else activeProvider }, move,
             transferEntries.filter { !createLinks && !partialRecovery && it.ref.providerId !in setOf("torrent", "apps") &&
                 it.metadata.recoveryNote == null && provider.recoverySource(it.ref) == null })
+        val destinations = mutableListOf<ResourceRef>()
+        val originalsToRemove = mutableListOf<ResourceEntry>()
+        var originalsRemovalStarted = false
         try {
             if (batch != null) {
                 activeProvider = batch.provider
@@ -519,6 +539,14 @@ object FileOperations {
                     update(OperationUpdate(itemsProcessed = movedEntries.size, totalItems = totalItems,
                         message = "Moved on the SFTP server (NATIVE_MOVE)", indeterminate = false,
                         cancellationCommitted = true))
+                    val movedSourceUris = buildList {
+                        fun appendTree(entry: ResourceEntry) {
+                            add(entry.uri)
+                            sourceChildren[entry.ref].orEmpty().forEach(::appendTree)
+                        }
+                        transferEntries.forEach(::appendTree)
+                    }
+                    StorageMutationEvents.publish(movedSourceUris + movedEntries.map { it.uri }, listOf(destinationFolderUri))
                     return movedEntries.map { it.ref }
                 } catch (error: Exception) {
                     val rollbackErrors = com.infinifolder.archive.RecoveryCancellation.withoutCancellation {
@@ -572,6 +600,14 @@ object FileOperations {
                         update(OperationUpdate(bytes = totalBytes ?: 0L, totalBytes = totalBytes,
                             itemsProcessed = transferEntries.size, totalItems = totalItems,
                             message = "Moved without copying file data", indeterminate = false))
+                        val movedSourceUris = buildList {
+                            fun appendTree(entry: ResourceEntry) {
+                                add(entry.uri)
+                                sourceChildren[entry.ref].orEmpty().forEach(::appendTree)
+                            }
+                            transferEntries.forEach(::appendTree)
+                        }
+                        StorageMutationEvents.publish(movedSourceUris + relocated.value.map { it.uri }, listOf(destinationFolderUri))
                         return relocated.value.map { it.ref }
                     }
                     is ProviderResult.Failure -> throw IOException(relocated.message, relocated.cause)
@@ -780,14 +816,18 @@ object FileOperations {
 
             fun copyFileWithProgress(
                 source: ResourceEntry,
-                destParentRef: ResourceRef
+                destParentRef: ResourceRef,
+                destinationNameOverride: String? = null,
+                pairedOverride: Boolean = false
             ): ResourceEntry {
                 if (isCancelled()) throw InterruptedException("Transfer cancelled")
                 val transferMetadata = captureMetadata(source)
                 torrentStats.set(null)
                 activeResumeDestination = null
                 activeTorrentTransfer = !useStagedRandomAccessFallback && !move && !createLinks && !partialRecovery && source.ref.providerId == "torrent"
-                val requestedName = requestedDestinationName(source)
+                val requestedName = destinationNameOverride ?: requestedDestinationName(source)
+                if (pairedOverride && fileSystem?.compatibleName(requestedName)?.let { it != requestedName } == true)
+                    throw IOException("Destination cannot preserve the associated icon filename '$requestedName'")
                 val shortcutPayload = shortcutPayloads[source.ref]
                 val resumeRouter = if (!useStagedRandomAccessFallback && !move && source.ref.providerId == "torrent")
                     activeProvider as? com.infinifolder.storage.RandomAccessTransferRouter else null
@@ -807,7 +847,14 @@ object FileOperations {
                 var torrentDownload = resumeRouter != null
                 activeTorrentTransfer = torrentDownload
                 var finalName = resumedCreate?.first?.name?.removeSuffix(".incomplete")
-                    ?: availableName(destParentRef, requestedName)
+                    ?: if (pairedOverride) {
+                        val names = destinationNames.getOrPut(destParentRef) {
+                            StorageSafety.complete(activeProvider.list(destParentRef)).map { it.metadata.name.lowercase(java.util.Locale.ROOT) }.toMutableSet()
+                        }
+                        if (requestedName.lowercase(java.util.Locale.ROOT) in names)
+                            throw IOException("Cannot preserve associated icon: destination '$requestedName' already exists")
+                        requestedName
+                    } else availableName(destParentRef, requestedName)
                 var targetName = resumedCreate?.first?.name ?: if (torrentDownload) "$finalName.incomplete" else finalName
                 if (torrentDownload && resumedCreate != null && !targetName.endsWith(".incomplete", ignoreCase = true)) {
                     val normalizedPartialName = fileSystem?.compatibleName("$targetName.incomplete") ?: "$targetName.incomplete"
@@ -867,6 +914,8 @@ object FileOperations {
                                         if (expectedSize != null && copied.value.metadata.sizeBytes != expectedSize)
                                             throw IOException("Server-side copy size verification failed; source retained")
                                         undo.created(source, copied.value, destParentRef, transferMetadata)
+                                        if (pairedOverride && copied.value.metadata.name != targetName)
+                                            throw IOException("Destination changed associated icon name '$targetName' to '${copied.value.metadata.name}'")
                                         undo.serverSideWritten(source.ref, expectedSize ?: copied.value.metadata.sizeBytes ?: 0L)
                                         serverSideCopiedSources += source.ref
                                         destinationNames.getValue(destParentRef).add(copied.value.metadata.name.lowercase(java.util.Locale.ROOT))
@@ -917,6 +966,12 @@ object FileOperations {
                 }
                 var createdEntry = createResult.value
                 if (!torrentDownload) undo.created(source, createdEntry, destParentRef, transferMetadata)
+                if (pairedOverride && createdEntry.metadata.name != finalName) {
+                    val cleanup = activeProvider.delete(createdEntry.ref)
+                    if (cleanup !is ProviderResult.Success) throw IOException(
+                        "Destination changed associated icon name '$finalName' to '${createdEntry.metadata.name}', and the unmatched icon remains at ${createdEntry.uri}")
+                    throw IOException("Destination cannot preserve associated icon filename '$finalName'")
+                }
                 destinationNames.getValue(destParentRef).add(createdEntry.metadata.name.lowercase(java.util.Locale.ROOT))
                 resumeRouter?.rememberResumeDestination(source.ref, destParentRef, requestedName, createdEntry.ref, targetName)
                 if (torrentDownload) activeResumeDestination = createdEntry.ref
@@ -1397,6 +1452,16 @@ object FileOperations {
                 return createdDir
             }
 
+            fun copyAssociatedOverrides(owner: ResourceEntry, copiedOwner: ResourceEntry, parent: ResourceRef) {
+                for (icon in associatedGroups[owner.ref]?.overrides.orEmpty()) {
+                    if (isCancelled()) throw InterruptedException("Transfer cancelled")
+                    val targetName = AssociatedIconResources.renamed(
+                        icon.metadata.name, owner.metadata.name, copiedOwner.metadata.name)
+                        ?: throw IOException("Cannot map associated icon ${icon.metadata.name} to ${copiedOwner.metadata.name}")
+                    copyFileWithProgress(icon, parent, targetName, pairedOverride = true)
+                }
+            }
+
             fun copyReadableFile(source: ResourceEntry, parent: ResourceRef): ResourceEntry? = try {
                 copyFileWithProgress(source, parent)
             } catch (e: SourceReadException) {
@@ -1424,11 +1489,11 @@ object FileOperations {
                     run {
                         for (child in children) {
                             if (isCancelled()) throw InterruptedException("Transfer cancelled")
-                            if (child.metadata.isDirectory && !child.metadata.isSymbolicLink) {
+                            if (child.ref in associatedOwnerByIcon) continue
+                            val copiedChild = if (child.metadata.isDirectory && !child.metadata.isSymbolicLink)
                                 copyTreeRecursively(child, createdDir.ref)
-                            } else {
-                                copyReadableFile(child, createdDir.ref)
-                            }
+                            else copyReadableFile(child, createdDir.ref)
+                            if (copiedChild != null) copyAssociatedOverrides(child, copiedChild, createdDir.ref)
                         }
                     }
                     // Apply directory restrictions/default ACLs only after children
@@ -1446,9 +1511,8 @@ object FileOperations {
                 return createdDir
             }
 
-            val destinations = mutableListOf<ResourceRef>()
-            val originalsToRemove = mutableListOf<ResourceEntry>()
             for (entry in transferEntries) {
+                if (entry.ref in associatedOwnerByIcon) continue
                 if (isCancelled()) throw InterruptedException("Transfer cancelled")
                 currentSourceRoot = entry.ref
                 undo.begin(entry)
@@ -1459,12 +1523,14 @@ object FileOperations {
                     copyReadableFile(entry, destRef)
                 }
                 if (copied == null) { itemsDone++; continue }
+                copyAssociatedOverrides(entry, copied, destRef)
                 destinations += copied.ref
                 if (move && entry.ref in incompleteRoots) {
                     onWarning("Source '${entry.metadata.name}' retained because contents or metadata could not be preserved completely.")
                 }
                 if (move && entry.ref !in incompleteRoots) {
                     originalsToRemove += entry
+                    originalsToRemove += associatedGroups[entry.ref]?.overrides.orEmpty()
                 }
                 itemsDone++
                 reportProgress(entry.metadata.name, 0L)
@@ -1491,6 +1557,7 @@ object FileOperations {
                     timed("Rechecking source: ${entry.metadata.name}", entry.metadata.name) { verifySource(entry) }
                     if (isCancelled()) throw InterruptedException("Move cancelled before original removal")
                     undo.beforeRemoval(entry)
+                    originalsRemovalStarted = true
                     val removed = timed("Removing verified original: ${entry.metadata.name}", entry.metadata.name) { provider.delete(entry.ref) }
                     if (removed !is ProviderResult.Success) throw IOException("Copy completed, but original removal failed: " +
                         ((removed as? ProviderResult.Failure)?.message ?: "Delete unsupported"))
@@ -1507,8 +1574,32 @@ object FileOperations {
                     cleanup.router.finishResume(cleanup.source, cleanup.destination)
                 }
             }
+            val changedUris = buildList {
+                if (move) {
+                    fun appendTree(entry: ResourceEntry) {
+                        add(entry.uri)
+                        sourceChildren[entry.ref].orEmpty().forEach(::appendTree)
+                    }
+                    transferEntries.forEach(::appendTree)
+                }
+                destinations.mapNotNullTo(this) { ref ->
+                    (provider.stat(ref) as? ProviderResult.Success)?.value?.uri
+                }
+            }
+            StorageMutationEvents.publish(changedUris, listOf(destinationFolderUri))
             return destinations
         } catch (error: Exception) {
+            if (move && originalsRemovalStarted && !isCancelled()) {
+                val failures = com.infinifolder.archive.RecoveryCancellation.withoutCancellation {
+                    com.infinifolder.archive.ReadDeviceScope.withScope(false) {
+                        undo.rollback { message -> update(OperationUpdate(message = message, indeterminate = true)) }
+                    }
+                }
+                if (failures.isNotEmpty()) throw TransferRollbackException(
+                    "Move failed during original removal and rollback was incomplete. " + failures.joinToString("\n"), error)
+                throw IOException("Move failed during original removal; originals were restored and copied destinations were removed. " +
+                    (error.message ?: "Storage operation failed"), error)
+            }
             if (isCancelled()) {
                 val failures = com.infinifolder.archive.RecoveryCancellation.withoutCancellation {
                     com.infinifolder.archive.ReadDeviceScope.withScope(false) {
@@ -1532,12 +1623,15 @@ object FileOperations {
         isCancelled: () -> Boolean
     ) {
         if (entries.isEmpty()) return
+        val associated = AssociatedIconResources.discover(provider, entries)
+        val deleteEntries = (entries + associated.values.flatMap { it.overrides }).distinctBy { it.ref }
         val batches = linkedMapOf<ResourceRef, com.infinifolder.storage.StorageWriteBatch?>()
         data class Scope(val storage: StorageProvider, val staged: Boolean)
         fun checkCancelled() { if (isCancelled()) throw InterruptedException("Delete cancelled") }
-        fun phase(message: String, done: Int = 0, total: Int = entries.size) {
+        fun phase(message: String, done: Int = 0, total: Int = deleteEntries.size) {
             update(OperationUpdate(itemsProcessed = done, totalItems = total, message = message, indeterminate = true))
         }
+        val changedUris = linkedSetOf<Uri>()
         fun scope(entry: ResourceEntry): Scope {
             val backing = provider.backingResource(entry.ref) ?: return Scope(provider, false)
             if (!batches.containsKey(backing)) {
@@ -1566,51 +1660,132 @@ object FileOperations {
             // Snapshot each selected container once, then resolve every selected
             // tree before deleting anything. Failed/partial listings abort all
             // unpublished sessions; links are never traversed.
-            val scopes = entries.map { it to scope(it) }
+            val scopes = deleteEntries.map { it to scope(it) }
             phase("Checking folders before deletion…")
-            val ordered = mutableListOf<Pair<ResourceEntry, Scope>>()
-            val visited = mutableSetOf<ResourceRef>()
-            fun collect(entry: ResourceEntry, scope: Scope) {
-                checkCancelled()
-                if (!visited.add(entry.ref)) return
-                if (entry.metadata.isDirectory && !entry.metadata.isSymbolicLink) {
-                    StorageSafety.complete(scope.storage.list(entry.ref)).forEach { collect(it, scope) }
+            data class DeleteUnit(val entry: ResourceEntry, val overrides: List<ResourceEntry>, val scope: Scope)
+            val groupedOverrides = linkedMapOf<ResourceRef, AssociatedIconResources.Group>().apply { putAll(associated) }
+            val overrideOwner = linkedMapOf<ResourceRef, ResourceRef>()
+            fun register(groups: Map<ResourceRef, AssociatedIconResources.Group>) {
+                groups.forEach { (owner, group) ->
+                    groupedOverrides[owner] = group
+                    group.overrides.forEach { overrideOwner[it.ref] = owner }
                 }
-                ordered += entry to scope
             }
-            scopes.forEach { (entry, scope) -> collect(entry, scope) }
+            register(associated)
+            val ordered = mutableListOf<DeleteUnit>()
+            val visited = mutableSetOf<ResourceRef>()
+            fun collect(entry: ResourceEntry, currentScope: Scope) {
+                checkCancelled()
+                if (!visited.add(entry.ref) || entry.ref in overrideOwner) return
+                if (entry.metadata.isDirectory && !entry.metadata.isSymbolicLink) {
+                    val children = StorageSafety.complete(currentScope.storage.list(entry.ref))
+                    register(AssociatedIconResources.groups(children))
+                    children.forEach { collect(it, currentScope) }
+                }
+                ordered += DeleteUnit(entry, groupedOverrides[entry.ref]?.overrides.orEmpty(), currentScope)
+            }
+            scopes.forEach { (entry, currentScope) -> collect(entry, currentScope) }
 
-            val total = ordered.size
+            val total = ordered.sumOf { 1 + it.overrides.size }
             com.infinifolder.storage.DiagnosticLog.record("delete.plan",
                 "items=$total containers=${batches.values.count { it != null }}")
             val startTime = System.nanoTime()
             var directDeletes = 0
-            for ((idx, item) in ordered.withIndex()) {
+            var completedItems = 0
+            fun alreadyMissing(result: ProviderResult<*>): Boolean =
+                (result as? ProviderResult.Failure)?.cause?.let { failure ->
+                    generateSequence(failure) { it.cause }.any { it is java.nio.file.NoSuchFileException }
+                } ?: false
+            fun deleteOne(entry: ResourceEntry, currentScope: Scope) {
                 checkCancelled()
-                val (entry, scope) = item
                 val started = System.nanoTime()
-                val result = scope.storage.delete(entry.ref)
-                val alreadyMissing = (result as? ProviderResult.Failure)?.cause
-                    ?.let { failure -> generateSequence(failure) { it.cause }.any { it is java.nio.file.NoSuchFileException } }
-                    ?: false
+                val result = currentScope.storage.delete(entry.ref)
+                val missing = alreadyMissing(result)
                 com.infinifolder.storage.DiagnosticLog.record("delete.entry",
-                    "name=${entry.metadata.name} provider=${entry.ref.providerId} staged=${scope.staged} " +
-                        "elapsedMs=${(System.nanoTime() - started) / 1_000_000} success=${result is ProviderResult.Success || alreadyMissing}" +
-                        if (alreadyMissing) " alreadyMissing=true" else "")
-                if (result !is ProviderResult.Success && !alreadyMissing) {
-                    val note = if (scope.staged) {
+                    "name=${entry.metadata.name} provider=${entry.ref.providerId} staged=${currentScope.staged} " +
+                        "elapsedMs=${(System.nanoTime() - started) / 1_000_000} success=${result is ProviderResult.Success || missing}" +
+                        if (missing) " alreadyMissing=true" else "")
+                if (result !is ProviderResult.Success && !missing) {
+                    val note = if (currentScope.staged) {
                         "Unpublished changes to this container will be discarded." +
                             if (directDeletes > 0) " Earlier items in other locations have already been deleted." else ""
                     } else "Some earlier items may already have been deleted."
                     throw IOException("Failed to delete ${entry.metadata.name}: " +
                         ((result as? ProviderResult.Failure)?.message ?: "Delete unsupported") + ". $note")
                 }
-                if (!scope.staged) directDeletes++
-                val elapsedMs = ((System.nanoTime() - startTime) / 1_000_000).coerceAtLeast(1)
-                val speed = ((idx + 1) * 1000L) / elapsedMs
-                update(OperationUpdate(itemsProcessed = idx + 1, totalItems = total, currentItem = entry.metadata.name,
-                    message = "Removing ${idx + 1} of $total ($speed items/s)", indeterminate = false))
+                if (!currentScope.staged) directDeletes++
             }
+            fun restoreOverrides(moved: List<Pair<ResourceEntry, ResourceEntry>>, currentScope: Scope): List<String> =
+                moved.asReversed().mapNotNull { (original, temporary) ->
+                    when (val result = currentScope.storage.rename(temporary.ref, original.metadata.name)) {
+                        is ProviderResult.Success -> {
+                            changedUris += temporary.uri
+                            changedUris += result.value.uri
+                            if (result.value.metadata.name == original.metadata.name) null
+                            else "${original.metadata.name} remained as ${result.value.uri}"
+                        }
+                        is ProviderResult.Failure -> "${original.metadata.name} (${result.message})"
+                        is ProviderResult.Unsupported -> "${original.metadata.name} (rename unsupported)"
+                    }
+                }
+            for (unit in ordered) {
+                checkCancelled()
+                if (unit.overrides.isEmpty() || unit.scope.staged) {
+                    unit.overrides.forEach { icon ->
+                        deleteOne(icon, unit.scope)
+                        if (!unit.scope.staged) changedUris += icon.uri
+                        completedItems++
+                    }
+                    deleteOne(unit.entry, unit.scope)
+                    if (!unit.scope.staged) changedUris += unit.entry.uri
+                    completedItems++
+                } else {
+                    val moved = mutableListOf<Pair<ResourceEntry, ResourceEntry>>()
+                    try {
+                        for ((index, icon) in unit.overrides.withIndex()) {
+                            val extension = icon.metadata.name.substringAfterLast('.', "").takeIf { it.isNotEmpty() }
+                                ?.let { ".$it" }.orEmpty()
+                            val temporaryName = ".infinifolder-delete-${java.util.UUID.randomUUID()}-$index$extension"
+                            val renamed = when (val result = unit.scope.storage.rename(icon.ref, temporaryName)) {
+                                is ProviderResult.Success -> result.value
+                                is ProviderResult.Failure -> throw IOException(
+                                    "Could not stage associated icon ${icon.metadata.name} for deletion: ${result.message}", result.cause)
+                                is ProviderResult.Unsupported -> throw IOException(
+                                    "Cannot delete ${unit.entry.metadata.name} with its associated icon: rename is unsupported")
+                            }
+                            moved += icon to renamed
+                            changedUris += icon.uri
+                            changedUris += renamed.uri
+                            if (renamed.metadata.name != temporaryName)
+                                throw IOException("Storage could not preserve ${icon.metadata.name} while deleting its owner")
+                        }
+                        deleteOne(unit.entry, unit.scope)
+                        changedUris += unit.entry.uri
+                    } catch (error: Exception) {
+                        val rollback = restoreOverrides(moved, unit.scope)
+                        if (rollback.isNotEmpty()) throw IOException(
+                            "Could not delete ${unit.entry.metadata.name}; associated icons could not all be restored: ${rollback.joinToString()}. " +
+                                (error.message ?: "Storage operation failed"), error)
+                        throw error
+                    }
+                    for ((original, temporary) in moved) {
+                        val result = unit.scope.storage.delete(temporary.ref)
+                        if (result !is ProviderResult.Success && !alreadyMissing(result)) {
+                            throw IOException("Deleted ${unit.entry.metadata.name}, but its associated icon is preserved at " +
+                                "${temporary.uri}: ${(result as? ProviderResult.Failure)?.message ?: "delete unsupported"}")
+                        }
+                        directDeletes++
+                        completedItems++
+                    }
+                    completedItems++
+                }
+                val elapsedMs = ((System.nanoTime() - startTime) / 1_000_000).coerceAtLeast(1)
+                val speed = (completedItems * 1000L) / elapsedMs
+                update(OperationUpdate(itemsProcessed = completedItems, totalItems = total,
+                    currentItem = unit.entry.metadata.name,
+                    message = "Removing $completedItems of $total ($speed items/s)", indeterminate = false))
+            }
+
             checkCancelled()
             var committedContainers = 0
             batches.values.filterNotNull().forEach { batch ->
@@ -1634,6 +1809,7 @@ object FileOperations {
                     com.infinifolder.storage.DiagnosticLog.record("delete.batch.cleanup-failed", error = it)
                 }
             }
+            StorageMutationEvents.publish(changedUris)
         }
     }
 }
