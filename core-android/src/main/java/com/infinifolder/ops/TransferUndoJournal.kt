@@ -65,7 +65,9 @@ internal class TransferUndoJournal(
         if (move) roots.forEach { it.originalParent = originalParent(it.source) }
     }
     fun beforeRemoval(source: ResourceEntry) {
-        val root = roots.firstOrNull { it.source.ref == source.ref } ?: return
+        val root = roots.firstOrNull { candidate ->
+            candidate.source.ref == source.ref || candidate.nodes.values.any { it.source.ref == source.ref }
+        } ?: return
         if (originalParent(source) != root.originalParent) throw IOException("Source parent changed during move; original retained")
         root.removalStarted = true
     }
@@ -152,7 +154,11 @@ internal class TransferUndoJournal(
             if (root.nodes.isEmpty()) continue
             report("Undoing ${if (move) "move" else "copy"}: ${root.source.metadata.name}")
             if (root.removalStarted) {
-                try { restore(root, root.nodes.values.first(), root.originalParent!!) }
+                try {
+                    val first = root.nodes.values.first()
+                    root.nodes.values.filter { it.parent == first.parent }
+                        .forEach { restore(root, it, root.originalParent!!) }
+                }
                 catch (e: Exception) {
                     failures += "${root.source.metadata.name}: ${e.message}. Destination copies retained at ${root.nodes.values.first().destination.uri}"
                     continue // Never remove the only verified copy after a restore conflict/failure.
