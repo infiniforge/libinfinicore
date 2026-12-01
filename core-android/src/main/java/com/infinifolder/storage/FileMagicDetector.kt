@@ -52,10 +52,16 @@ object FileMagicDetector {
         if (actual == null) return "application/octet-stream"
         if (actual == candidate) return candidate
         if (actual == "application/zip") {
-            if (candidate in PARSER_VALIDATED_ZIP_DOCUMENT_MIMES) return actual
+            // The ZIP signature confirms the container, while the registered
+            // package/format parser owns the document identity (DOCX/EPUB/ODF).
+            // Keep that identity so it reaches its reader; Browse archive stays
+            // available as a separate user action.
+            if (com.infinifolder.mime.MimeRegistry.packageFormat(fileName, candidate)?.container == "zip")
+                return candidate
             if (com.infinifolder.archive.ArchiveFormats.packageMimeType(fileName)?.let(com.infinifolder.mime.MimeRegistry::normalize) == candidate)
                 return candidate
         }
+        if (declaresCompatibleMimeAlias(fileName, candidate, actual)) return candidate
         if (actual == "application/x-ole-storage" && candidate in LEGACY_OFFICE_MIMES) return candidate
         if ((actual == "image/tiff" && candidate == "image/x-adobe-dng") ||
             (actual == "image/jp2" && candidate == "image/jpx") ||
@@ -73,23 +79,34 @@ object FileMagicDetector {
     }
 
     private val LEGACY_OFFICE_MIMES = setOf("application/msword", "application/vnd.ms-excel", "application/vnd.ms-powerpoint")
-    private val PARSER_VALIDATED_ZIP_DOCUMENT_MIMES = setOf(
-        "application/epub+zip",
-        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        "application/vnd.openxmlformats-officedocument.wordprocessingml.template",
-        "application/vnd.ms-word.document.macroenabled.12", "application/vnd.ms-word.template.macroenabled.12",
-        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        "application/vnd.openxmlformats-officedocument.spreadsheetml.template",
-        "application/vnd.ms-excel.sheet.macroenabled.12", "application/vnd.ms-excel.template.macroenabled.12",
-        "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-        "application/vnd.openxmlformats-officedocument.presentationml.slideshow",
-        "application/vnd.openxmlformats-officedocument.presentationml.template",
-        "application/vnd.ms-powerpoint.presentation.macroenabled.12",
-        "application/vnd.ms-powerpoint.slideshow.macroenabled.12", "application/vnd.ms-powerpoint.template.macroenabled.12",
-        "application/vnd.oasis.opendocument.text", "application/vnd.oasis.opendocument.text-template",
-        "application/vnd.oasis.opendocument.spreadsheet", "application/vnd.oasis.opendocument.spreadsheet-template",
-        "application/vnd.oasis.opendocument.presentation", "application/vnd.oasis.opendocument.presentation-template"
-    )
+
+    private data class CompatibleMimeAliases(val revision: Long, val byExtension: Map<String, Set<Pair<String, String>>>)
+    @Volatile private var compatibleMimeAliases: CompatibleMimeAliases? = null
+
+    /** Use same-module extension declarations to reconcile MIME aliases without another static type table. */
+    private fun declaresCompatibleMimeAlias(fileName: String, candidate: String, actual: String): Boolean {
+        val extension = fileName.substringAfterLast('.', "").lowercase(Locale.ROOT)
+        if (extension.isEmpty()) return false
+        val runtime = io.github.gretchycat.infinistream.RuntimeCapabilities.installed()
+        val aliases = compatibleMimeAliases?.takeIf { it.revision == runtime.revision } ?: synchronized(this) {
+            compatibleMimeAliases?.takeIf { it.revision == runtime.revision } ?: run {
+                val byExtension = runtime.registeredHandlers(io.github.gretchycat.infinistream.Operations.IDENTIFY)
+                    .flatMap { it.describe().formats }
+                    .flatMap { format ->
+                        val mimes = format.mimeTypes.map(com.infinifolder.mime.MimeRegistry::normalize)
+                            .filterNot { it.contains('*') }.distinct()
+                        if (mimes.size < 2) emptyList() else format.extensions.flatMap { ext ->
+                            mimes.flatMap { left -> mimes.map { right ->
+                                ext.lowercase(Locale.ROOT) to (left to right)
+                            } }
+                        }
+                    }.groupBy({ it.first }, { it.second })
+                    .mapValues { (_, pairs) -> pairs.toSet() }
+                CompatibleMimeAliases(runtime.revision, byExtension).also { compatibleMimeAliases = it }
+            }
+        }
+        return (candidate to actual) in aliases.byExtension[extension].orEmpty()
+    }
 
     fun detect(file: File, peekCompressedPayload: Boolean = false): FileMagicResult? {
         if (!file.exists() || !file.isFile || !file.canRead()) return null
@@ -144,18 +161,22 @@ object FileMagicDetector {
                     registeredIdentity(header, file.name, com.infinifolder.mime.MimeRegistry.guess(file.name), len, null)
                         ?.let { return@use it }
                     val extension = file.name.substringAfterLast('.', "").lowercase(Locale.ROOT)
-                    val innerResult = if (peekCompressedPayload || extension == "vgz") {
+                    val innerBytes = if (peekCompressedPayload || extension == "vgz" || extension == "wmz") {
                         try {
                             file.inputStream().use { rawIn ->
                                 openCompressedStream(rawIn, compressor).use { decIn ->
-                                    val innerBuf = readUpTo(decIn, 69632)
-                                    detectFromBytes(innerBuf, null, null, null)
+                                    readUpTo(decIn, 69632)
                                 }
                             }
                         } catch (_: Exception) {
                             null
                         }
                     } else null
+                    val innerResult = innerBytes?.let { detectFromBytes(it, null, null, null) }
+
+                    if (extension == "wmz" && innerBytes?.let(::isWmfPayload) == true) {
+                        return@use FileMagicResult("image/wmf", "${compressor.label}-compressed Windows Metafile")
+                    }
 
                     val audioWrapper = extension == "vgz" && innerResult?.mimeType == "audio/x-vgm"
                     if (innerResult != null && (innerResult.isArchiveOrDiscImage || audioWrapper)) {
@@ -211,13 +232,17 @@ object FileMagicDetector {
                 val compressor = detectOuterCompressor(prefix)
                 if (compressor != null) {
                     registeredIdentity(prefix, fileNameHint, expectedMimeType, resourceLength, null)?.let { return it }
-                    val innerResult = try {
+                    val innerBytes = try {
                         openCompressedStream(prefix.inputStream(), compressor).use { decIn ->
-                            val innerBuf = readUpTo(decIn, 69632)
-                            detectFromBytes(innerBuf, null, null)
+                            readUpTo(decIn, 69632)
                         }
                     } catch (_: Throwable) {
                         null
+                    }
+                    val innerResult = innerBytes?.let { detectFromBytes(it, null, null) }
+                    val isWmz = fileNameHint?.substringAfterLast('.', "")?.equals("wmz", true) == true
+                    if (isWmz && innerBytes?.let(::isWmfPayload) == true) {
+                        return FileMagicResult("image/wmf", "${compressor.label}-compressed Windows Metafile")
                     }
                     val audioWrapper = fileNameHint?.substringAfterLast('.', "")?.equals("vgz", true) == true &&
                         innerResult?.mimeType == "audio/x-vgm"
@@ -345,7 +370,7 @@ object FileMagicDetector {
             return FileMagicResult("application/x-guitar-pro", "Guitar Pro 3 Score")
         if (header.size >= 4 && String(header, 0, 4, StandardCharsets.US_ASCII) == "MSCF")
             return FileMagicResult("application/vnd.ms-cab-compressed", "Microsoft Cabinet Archive", true)
-        if (header.size >= 4 && header[0] == 0x60.toByte() && header[1] == 0xea.toByte())
+        if (hasValidArjHeader(header))
             return FileMagicResult("application/x-arj", "ARJ Archive", true)
         if (header.size >= 1028) {
             val signature = ((header[1024].toInt() and 255) shl 8) or (header[1025].toInt() and 255)
@@ -1043,6 +1068,19 @@ object FileMagicDetector {
         return false
     }
 
+    // ARJ's two-byte marker also occurs in executable/ROM data. Require the
+    // complete main header, its declared bounds and CRC before claiming a container.
+    private fun hasValidArjHeader(bytes: ByteArray): Boolean {
+        if (bytes.size < 38 || u8(bytes, 0) != 0x60 || u8(bytes, 1) != 0xea) return false
+        val size = u16le(bytes, 2)
+        if (size !in 30..2600 || bytes.size < size + 8) return false
+        val basicSize = u8(bytes, 4)
+        if (basicSize !in 30..size || u8(bytes, 10) != 2) return false // main-header file type
+        val crc = java.util.zip.CRC32().apply { update(bytes, 4, size) }.value
+        val expected = (0..3).fold(0L) { value, i -> value or (u8(bytes, size + 4 + i).toLong() shl (8 * i)) }
+        return crc == expected
+    }
+
     private val identifying=ThreadLocal.withInitial {false}
 
     private fun probePrefixLength(fileName: String, expectedMimeType: String?): Int {
@@ -1296,6 +1334,22 @@ object FileMagicDetector {
             return OuterCompressor.ZSTD
         }
         return null
+    }
+
+    /** WMZ is a gzip-wrapped WMF. Validate its inner header and first record before routing it as an image. */
+    private fun isWmfPayload(bytes: ByteArray): Boolean {
+        val placeable = bytes.size >= 22 && u32le(bytes, 0) == 0x9AC6CDD7L
+        val start = if (placeable) 22 else 0
+        if (bytes.size < start + 24) return false
+        val type = u16le(bytes, start)
+        val headerWords = u16le(bytes, start + 2)
+        val version = u16le(bytes, start + 4)
+        val fileWords = u32le(bytes, start + 6)
+        val maxRecordWords = u32le(bytes, start + 12)
+        if (type !in 1..2 || headerWords != 9 || version !in setOf(0x0100, 0x0300) ||
+            fileWords < 12 || maxRecordWords < 3) return false
+        val firstRecordWords = u32le(bytes, start + 18)
+        return firstRecordWords in 3..(fileWords - headerWords)
     }
 
     private fun openCompressedStream(raw: InputStream, compressor: OuterCompressor): InputStream {

@@ -15,6 +15,12 @@ contracts. A caller must close each returned stream/device. Capability results
 retain supported, unsupported, and unknown states; permission and I/O failures
 are not an invitation to fall back to a less restrictive path.
 
+`FileSystemInfo` reports `availableBytes` and `totalBytes` independently when a
+provider can identify them. Unknown capacity remains `null`; implementations do
+not estimate it from directory contents. Android local and recognized external
+storage paths use `StatFs`, while mounted filesystem adapters may report the
+capacity available from their on-disk metadata.
+
 Applications normally use libinfiniselect for external storage selection.
 This support library exists for the shared viewer UI and Infinifolder internals;
 libinfiniselect does not depend on it.
@@ -32,13 +38,3 @@ python3 scripts/fetch-dependencies.py
 
 Only libinfinistream is fetched. No sibling checkout is used. Original source
 provenance is gretchycat/libinfinistore (the extraction is recorded in its Git
-history). Original code is licensed under MIT; see LICENSE.md; third-party license
-terms continue to apply.
-
-## Separation audit update
-
-Original resource types and package names are retained. Core is the owner of the extracted platform support; no classes are copied back into Store. Exception types used by backend implementations are explicit public contracts.
-
-## Compressed format identity
-
-Registered format validators run before generic compressor classification for compressed files/streams. A verified SVGZ image can therefore retain its image identity while arbitrary gzip remains a compressed container. Core continues to depend only on Stream and its declared platform/compression adapters; image validation remains in Canvas through the capability interface.
