@@ -60,3 +60,14 @@ ARJ identification requires a complete main header with valid length, main-heade
 file type and CRC32. The two-byte marker alone is insufficient. Numbered ARJ
 volume suffixes overlap other file types and remain filename candidates only;
 callers must verify content before automatically browsing a container.
+
+## Decoder memory budgets
+
+`DecoderMemory` supplies the shared XZ/LZMA and Commons 7z memory limit. The
+dictionary allowance is one eighth of the Java heap, clamped to 16–64 MiB,
+plus 1 MiB for decoder bookkeeping. The total per-decoder limit is 17–65 MiB;
+this is independent of the disposable disk cache and does not guarantee that
+several concurrent decoders fit in memory. Larger dictionaries still fail.
+A 64 MiB LZMA2 dictionary needs 65570 KiB with the pinned XZ decoder, so a
+65536 KiB total limit rejected valid archives. Generated XZ regression fixtures
+cover that boundary and rejection of an oversized dictionary.
