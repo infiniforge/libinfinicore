@@ -64,10 +64,14 @@ callers must verify content before automatically browsing a container.
 ## Decoder memory budgets
 
 `DecoderMemory` supplies the shared XZ/LZMA and Commons 7z memory limit. The
-dictionary allowance is one eighth of the Java heap, clamped to 16–64 MiB,
-plus 1 MiB for decoder bookkeeping. The total per-decoder limit is 17–65 MiB;
+dictionary allowance is one quarter of the Java heap, clamped to 16–128 MiB,
+plus 1 MiB for decoder bookkeeping. The total per-decoder limit is 17–129 MiB;
 this is independent of the disposable disk cache and does not guarantee that
 several concurrent decoders fit in memory. Larger dictionaries still fail.
 A 64 MiB LZMA2 dictionary needs 65570 KiB with the pinned XZ decoder, so a
 65536 KiB total limit rejected valid archives. Generated XZ regression fixtures
 cover that boundary and rejection of an oversized dictionary.
+
+The 96 MiB archive report (98338 KiB required) exceeded the former 65 MiB cap.
+Generated decoder checks now cover 64/96/128 MiB dictionaries and rejection of
+256 MiB dictionaries. Smaller heaps retain a proportionally smaller budget.
