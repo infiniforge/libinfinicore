@@ -60,3 +60,22 @@ ARJ identification requires a complete main header with valid length, main-heade
 file type and CRC32. The two-byte marker alone is insufficient. Numbered ARJ
 volume suffixes overlap other file types and remain filename candidates only;
 callers must verify content before automatically browsing a container.
+
+## Decoder memory budgets
+
+`DecoderMemory` supplies the shared XZ/LZMA and Commons 7z memory limit. The
+dictionary allowance is one quarter of the Java heap, clamped to 16–128 MiB,
+plus 1 MiB for decoder bookkeeping. The total per-decoder limit is 17–129 MiB;
+this is independent of the disposable disk cache and does not guarantee that
+several concurrent decoders fit in memory. Larger dictionaries still fail.
+A 64 MiB LZMA2 dictionary needs 65570 KiB with the pinned XZ decoder, so a
+65536 KiB total limit rejected valid archives. Generated XZ regression fixtures
+cover that boundary and rejection of an oversized dictionary.
+
+The 96 MiB archive report (98338 KiB required) exceeded the former 65 MiB cap.
+Generated decoder checks now cover 64/96/128 MiB dictionaries and rejection of
+256 MiB dictionaries. Smaller heaps retain a proportionally smaller budget.
+
+Cache allocation recreates a removed disposable cache root while the process remains alive. Failed root/entry creation records filesystem free space; this is distinct from budget exhaustion. Idle completed copies remain eligible for LRU eviction before capacity errors, while active leases and unfinished edits remain protected.
+
+InfiniFolder `.iflink` metadata preserves optional `infiniPlaySystem` across JSON read/write. It identifies the last successfully used emulator system for icon presentation; it does not grant source access or select an engine.

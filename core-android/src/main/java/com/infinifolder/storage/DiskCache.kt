@@ -112,7 +112,19 @@ class DiskCache private constructor(context: Context) {
         val fits = makeRoom(expected)
         rejectSize(expected)
         if (!fits) throw CacheCapacityException("The cache is occupied by files still in use. Close a viewer or copy this file to a storage folder instead.")
-        val dir = File(directory, UUID.randomUUID().toString()).apply { if (!mkdir()) throw IOException("Cannot create cache entry") }
+        // Android or a user may clear cache while this singleton remains alive.
+        // Recreate the disposable root for each allocation rather than requiring
+        // a process restart after cache cleanup.
+        if (!directory.isDirectory && !directory.mkdirs() && !directory.isDirectory) {
+            DiagnosticLog.record("cache.root-create-failed", "exists=${directory.exists()} freeBytes=${directory.parentFile?.usableSpace}")
+            throw IOException("Cannot recreate the cache directory. Check available storage and retry.")
+        }
+        val dir = File(directory, UUID.randomUUID().toString()).apply {
+            if (!mkdir()) {
+                DiagnosticLog.record("cache.entry-create-failed", "rootExists=${directory.isDirectory} freeBytes=${directory.usableSpace} usedBytes=${usage().first} pinnedBytes=${usage().second}")
+                throw IOException("Cannot create cache entry (${directory.usableSpace / MIB} MB free on device).")
+            }
+        }
         val entry = Entry(dir, expected, System.currentTimeMillis(), 1)
         entries.add(entry)
         touch(entry)
