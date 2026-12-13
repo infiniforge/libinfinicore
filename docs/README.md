@@ -11,3 +11,4 @@ Provider-neutral resource contracts and Android local/SAF support.
 ## API, architecture, and implementation documentation
 
 - [README.md](../README.md) — public API overview, build instructions, and supported boundary.
+- [LICENSE.md](../LICENSE.md).
