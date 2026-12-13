@@ -75,3 +75,7 @@ cover that boundary and rejection of an oversized dictionary.
 The 96 MiB archive report (98338 KiB required) exceeded the former 65 MiB cap.
 Generated decoder checks now cover 64/96/128 MiB dictionaries and rejection of
 256 MiB dictionaries. Smaller heaps retain a proportionally smaller budget.
+
+Cache allocation recreates a removed disposable cache root while the process remains alive. Failed root/entry creation records filesystem free space; this is distinct from budget exhaustion. Idle completed copies remain eligible for LRU eviction before capacity errors, while active leases and unfinished edits remain protected.
+
+InfiniFolder `.iflink` metadata preserves optional `infiniPlaySystem` across JSON read/write. It identifies the last successfully used emulator system for icon presentation; it does not grant source access or select an engine.

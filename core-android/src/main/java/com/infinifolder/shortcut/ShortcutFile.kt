@@ -9,7 +9,8 @@ data class ShortcutInfo(
     val targetMimeType: String? = null,
     val targetIsDirectory: Boolean = false,
     val iconBase64: String? = null,
-    val createdAtMillis: Long = System.currentTimeMillis()
+    val createdAtMillis: Long = System.currentTimeMillis(),
+    val infiniPlaySystem: String? = null
 ) {
     fun toJson(): String {
         val obj = JSONObject()
@@ -20,6 +21,7 @@ data class ShortcutInfo(
         if (!targetMimeType.isNullOrBlank()) obj.put("targetMimeType", targetMimeType)
         obj.put("targetIsDirectory", targetIsDirectory)
         if (!iconBase64.isNullOrBlank()) obj.put("iconBase64", iconBase64)
+        infiniPlaySystem?.let { obj.put("infiniPlaySystem", it) }
         obj.put("createdAtMillis", createdAtMillis)
         return obj.toString(2)
     }
@@ -46,6 +48,7 @@ data class ShortcutInfo(
                     targetMimeType = obj.optString("targetMimeType").takeIf { it.isNotEmpty() },
                     targetIsDirectory = obj.optBoolean("targetIsDirectory", false),
                     iconBase64 = obj.optString("iconBase64").takeIf { it.isNotEmpty() },
+                    infiniPlaySystem = obj.optString("infiniPlaySystem").takeIf { it.isNotBlank() },
                     createdAtMillis = obj.optLong("createdAtMillis", System.currentTimeMillis())
                 )
             } catch (_: Exception) {
