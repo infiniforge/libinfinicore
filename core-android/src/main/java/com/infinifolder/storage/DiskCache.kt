@@ -226,21 +226,44 @@ class DiskCache private constructor(context: Context) {
     fun stage(name: String, expectedBytes: Long? = null, key: String? = null, input: () -> java.io.InputStream): Lease {
         if (key != null) acquire(key)?.let { return it }
         val lease = allocate(name, expectedBytes)
+        val observer = stagingProgress.get()
         try {
+            observer?.invoke(name, 0L, expectedBytes)
+            var reportedAt = 0L
             input().use { source -> lease.output().use { target ->
                 io.github.gretchycat.infinistream.copy(source, target,
                     io.github.gretchycat.infinistream.CancellationToken {
                         com.infinifolder.archive.RecoveryCancellation.check()
                         false
+                    }, progress = io.github.gretchycat.infinistream.ProgressObserver {
+                        val now = android.os.SystemClock.uptimeMillis()
+                        if (now - reportedAt >= 250L) {
+                            reportedAt = now
+                            observer?.invoke(name, it.completed, expectedBytes)
+                        }
                     }, bufferSize = 128 * 1024)
             } }
             if (expectedBytes != null && lease.file.length() != expectedBytes) throw IOException("Source length changed while caching")
+            observer?.invoke(name, lease.file.length(), expectedBytes)
             lease.complete(key)
             return lease
         } catch (error: Throwable) { lease.close(); throw error }
     }
 
     companion object {
+        private val stagingProgress = ThreadLocal<((String, Long, Long?) -> Unit)?>()
+
+        /** Observe synchronous staging for a foreground open, including nested provider calls.
+         * Cache hits emit nothing. Observer exceptions abort staging and clean the partial lease.
+         * The previous observer is restored on every exit; background readers are unaffected.
+         */
+        fun <T> withStagingProgress(observer: (String, Long, Long?) -> Unit, work: () -> T): T {
+            val previous = stagingProgress.get()
+            stagingProgress.set(observer)
+            return try { work() } finally {
+                if (previous == null) stagingProgress.remove() else stagingProgress.set(previous)
+            }
+        }
         private const val DIRECTORY_NAME = "managed-cache-v1"
         const val MIB = 1024L * 1024L
         const val DEFAULT_BUDGET = 200L * MIB

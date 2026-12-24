@@ -12,3 +12,5 @@ Provider-neutral resource contracts and Android local/SAF support.
 
 - [README.md](../README.md) — public API overview, build instructions, and supported boundary.
 - [LICENSE.md](../LICENSE.md).
+
+- [Foreground cache staging progress](../README.md#foreground-cache-staging-progress).

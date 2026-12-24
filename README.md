@@ -79,3 +79,14 @@ Generated decoder checks now cover 64/96/128 MiB dictionaries and rejection of
 Cache allocation recreates a removed disposable cache root while the process remains alive. Failed root/entry creation records filesystem free space; this is distinct from budget exhaustion. Idle completed copies remain eligible for LRU eviction before capacity errors, while active leases and unfinished edits remain protected.
 
 InfiniFolder `.iflink` metadata preserves optional `infiniPlaySystem` across JSON read/write. It identifies the last successfully used emulator system for icon presentation; it does not grant source access or select an engine.
+
+## Foreground cache staging progress
+
+`DiskCache.withStagingProgress(observer) { work() }` observes synchronous cache
+materialization on the calling thread, including nested provider calls. The
+observer receives name, copied bytes and nullable expected length before copying,
+at bounded intervals, and after a complete copy. Cache hits emit no transfer.
+Exceptions from the observer abort staging and remove its incomplete lease.
+Nested scopes restore the previous observer on every exit; other threads and
+background thumbnail readers are unaffected. Hosts own progress UI and may combine
+this scope with `RecoveryCancellation.withCancellation` for operation cancellation.
