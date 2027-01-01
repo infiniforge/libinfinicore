@@ -7,7 +7,7 @@ object ArchiveFormats {
     val knownExtensions:Set<String> get() = SIMPLE_EXTENSIONS + COMPOUND_EXTENSIONS.map { it.removePrefix(".") }
     /** MIME selectors accepted by the built-in archive and filesystem-image readers. */
     val knownMimeTypes:Set<String> get() = ARCHIVE_MIME_TYPES
-    private val DISC_BASE_EXTENSIONS = setOf(
+    private val DISC_BASE_EXTENSIONS = MacArchiveFormats.imageExtensions + setOf(
         "iso", "cdr",
         "img", "raw", "ima", "flp",
         "fat", "vfat", "exfat",
@@ -41,7 +41,7 @@ object ArchiveFormats {
         "application/jspf+json", "application/x-cue", "application/x-cdrdao-toc"
     )
 
-    private val SIMPLE_EXTENSIONS = setOf(
+    private val SIMPLE_EXTENSIONS = MacArchiveFormats.legacyExtensions + setOf("xar") + setOf(
         "zip", "jar", "war", "ear", "apk", "xapk", "apkm", "aab", "aar", "love", "ipa", "cbz",
         "tar", "tgz", "tbz", "tbz2", "txz", "tzst", "tlz", "taz", "cbt",
         "7z", "cb7", "rar", "cbr", "arj", "cab", "zst",
@@ -55,7 +55,7 @@ object ArchiveFormats {
             com.infinifolder.mime.MimeRegistry.normalize(mimeType) in PLAYLIST_MIME_TYPES
     }
 
-    private val DISC_MIME_TYPES = setOf(
+    private val DISC_MIME_TYPES = MacArchiveFormats.imageMimes + setOf(
         "application/x-iso9660-image",
         "application/x-cd-image",
         "application/x-raw-disk-image",
@@ -71,7 +71,7 @@ object ArchiveFormats {
         "application/x-atari-atr", "application/x-3do-opera-image", "application/x-acorn-dfs-disk", "application/x-apple2-disk-image"
     )
 
-    private val ARCHIVE_MIME_TYPES = setOf(
+    private val ARCHIVE_MIME_TYPES = MacArchiveFormats.legacyMimes + setOf("application/x-xar") + setOf(
         "application/zip",
         "application/vnd.rar", "application/x-rar-compressed", "application/x-arj",
         "application/vnd.ms-cab-compressed", "application/x-cabinet",

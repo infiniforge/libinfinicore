@@ -327,6 +327,8 @@ object FileMagicDetector {
         probeSource: io.github.gretchycat.infinistream.SourceResource?
     ): FileMagicResult? {
         if (header.isEmpty()) return null
+        com.infinifolder.archive.MacArchiveFormats.detect(header, vhdFooterAtEof, resourceLength)
+            ?.let { (mime, description) -> return FileMagicResult(mime, description, true) }
         registeredIdentity(header, fileNameHint, expectedMimeType, resourceLength, probeSource)?.let{return it}
         if(header.size>=128 && u8(header,5)==0xaf && u8(header,4) in setOf(0x11,0x12)){
             fun word(at:Int)=u8(header,at) or (u8(header,at+1) shl 8)
